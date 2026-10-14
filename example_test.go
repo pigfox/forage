@@ -22,6 +22,9 @@ func Example() {
 		log.Fatal(err)
 	}
 	res, err := client.Get(context.Background(), "https://example.com/")
+	if errors.Is(err, forage.ErrHostBlocked) {
+		log.Fatal(err) // the site said no; this client will not ask it again
+	}
 	if err != nil {
 		log.Fatal(err) // no response at all, or robots.txt said no
 	}
@@ -38,8 +41,9 @@ func Example() {
 	fmt.Println(rec["title"], rec["link"])
 }
 
-// A fuller setup: several identities, a slower pace for one host, and
-// headless Chrome for pages that need JavaScript.
+// A fuller setup: your own User-Agent, several identities, a slower pace
+// for one host, and headless Chrome for pages that need JavaScript. A host
+// that blocks or challenges the client is not asked again.
 func Example_configured() {
 	if err := configured(context.Background()); err != nil {
 		log.Fatal(err)
@@ -48,9 +52,9 @@ func Example_configured() {
 
 func configured(ctx context.Context) error {
 	pool, err := session.NewPool(session.Config{
-		Size:      3, // direct connections; pass Proxies to spread over proxies
-		Languages: []string{"en-US", "en-GB"},
-		Timezones: []string{"America/New_York", "Europe/London"},
+		Size:     3, // direct connections; pass Proxies to spread over proxies
+		Language: "en-GB",
+		Timezone: "Europe/London",
 	})
 	if err != nil {
 		return err
@@ -65,16 +69,22 @@ func configured(ctx context.Context) error {
 	defer chrome.Close()
 
 	client, err := forage.New(forage.Config{
-		Pool:           pool,
-		Limiter:        limiter,
-		Browser:        chrome,
-		BrowserOnBlock: true,
-		Retry:          pace.Policy{MaxAttempts: 4},
+		UserAgent: "examplebot/1.0 (+mailto:ops@example.com)",
+		Pool:      pool,
+		Limiter:   limiter,
+		Browser:   chrome,
+		Retry:     pace.Policy{MaxAttempts: 4},
 	})
 	if err != nil {
 		return err
 	}
 	res, err := client.Get(ctx, "https://example.com/app")
+	var blocked *forage.BlockedError
+	if errors.As(err, &blocked) {
+		// The site said no. This client sends it nothing more; move on.
+		fmt.Println("stopped at", blocked.Host, blocked.Outcome)
+		return nil
+	}
 	if err != nil {
 		return err
 	}

@@ -59,7 +59,7 @@ document.getElementById('root').textContent = 'built in the browser';
 		_, _ = io.WriteString(w, `<html><body><pre id="out"></pre><script>
 document.getElementById('out').textContent = [
   navigator.userAgent, navigator.language,
-  Intl.DateTimeFormat().resolvedOptions().timeZone].join('|');
+  Intl.DateTimeFormat().resolvedOptions().timeZone, navigator.webdriver].join('|');
 </script><p id="hdr">`+r.Header.Get("X-Extra")+`|`+r.Header.Get("Accept-Language")+`</p></body></html>`)
 	})
 	mux.HandleFunc("/missing", func(w http.ResponseWriter, _ *http.Request) {
@@ -124,14 +124,23 @@ func TestFetchAppliesIdentity(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// forage's own User-Agent, and navigator.webdriver stays true: the
+	// browser does not hide that it is automated.
 	body := string(resp.Body)
-	if strings.Contains(body, "Headless") {
-		t.Fatalf("user agent still says Headless: %s", body)
-	}
-	for _, want := range []string{"|de-DE|Asia/Tokyo", "hello|de-DE,de;q=0.9"} {
+	for _, want := range []string{fetch.DefaultUserAgent + "|de-DE|Asia/Tokyo|true", "hello|de-DE,de;q=0.9"} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("%q missing from %s", want, body)
 		}
+	}
+
+	// A profile's User-Agent replaces the default.
+	profile := fetch.DefaultProfile.WithUserAgent("examplebot/1.0")
+	resp, err = b.Fetch(context.Background(), fetch.Request{URL: srv.URL + "/whoami", Profile: &profile})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(resp.Body), ">examplebot/1.0|") {
+		t.Fatalf("profile User-Agent not sent: %s", resp.Body)
 	}
 }
 

@@ -114,11 +114,12 @@ func TestRobotsUsesTheBaseRequest(t *testing.T) {
 	}))
 	defer srv.Close()
 	r := NewRobots(fetch.New(fetch.Options{}), 0)
-	base := fetch.Request{Profile: &fetch.Safari, Method: http.MethodPost, Body: []byte("x")}
+	profile := fetch.DefaultProfile.WithUserAgent("examplebot/1.0")
+	base := fetch.Request{Profile: &profile, Method: http.MethodPost, Body: []byte("x")}
 	if _, err := r.Allowed(context.Background(), srv.URL+"/", "x", base); err != nil {
 		t.Fatal(err)
 	}
-	if got := ua.Load().(string); got != fetch.Safari.UserAgent()+"|GET" {
+	if got := ua.Load().(string); got != "examplebot/1.0|GET" {
 		t.Fatalf("robots request went out as %q", got)
 	}
 }

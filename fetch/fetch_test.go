@@ -6,7 +6,6 @@ import (
 	"compress/gzip"
 	"compress/zlib"
 	"context"
-	"crypto/tls"
 	"encoding/base64"
 	"errors"
 	"io"
@@ -38,20 +37,15 @@ func mustFetch(t *testing.T, c *Client, req Request) *Response {
 	return resp
 }
 
-func TestFetchHTTP2WithEachProfile(t *testing.T) {
+func TestFetchHTTP2(t *testing.T) {
 	srv := newTLSServer(t, true, http.HandlerFunc(echo))
-	c := clientFor(srv, Options{})
-	for _, p := range Profiles() {
-		t.Run(p.Name, func(t *testing.T) {
-			resp := mustFetch(t, c, Request{URL: srv.URL, Profile: &p})
-			want := "HTTP/2.0|" + p.UserAgent() + "|"
-			if !strings.HasPrefix(string(resp.Body), want) {
-				t.Fatalf("body %q, want prefix %q", resp.Body, want)
-			}
-			if resp.Proto != "HTTP/2.0" || resp.Status != 200 {
-				t.Fatalf("proto %q status %d", resp.Proto, resp.Status)
-			}
-		})
+	resp := mustFetch(t, clientFor(srv, Options{}), Request{URL: srv.URL})
+	want := "HTTP/2.0|" + DefaultUserAgent + "|"
+	if !strings.HasPrefix(string(resp.Body), want) {
+		t.Fatalf("body %q, want prefix %q", resp.Body, want)
+	}
+	if resp.Proto != "HTTP/2.0" || resp.Status != 200 {
+		t.Fatalf("proto %q status %d", resp.Proto, resp.Status)
 	}
 }
 
@@ -92,13 +86,14 @@ func TestFetchHTTP1OverTLS(t *testing.T) {
 func TestFetchPlainHTTPAndHeaders(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(echo))
 	defer srv.Close()
-	c := New(Options{Profile: Firefox})
+	profile := Profile{Name: "custom", Headers: []Header{{"User-Agent", "examplebot/1.0"}}}
+	c := New(Options{Profile: profile})
 	resp := mustFetch(t, c, Request{
 		URL:      srv.URL,
 		Language: "de-DE",
 		Header:   http.Header{"x-extra": {"yes"}},
 	})
-	want := "HTTP/1.1|" + Firefox.UserAgent() + "|de-DE,de;q=0.9|yes"
+	want := "HTTP/1.1|examplebot/1.0|de-DE,de;q=0.9|yes"
 	if string(resp.Body) != want {
 		t.Fatalf("got %q, want %q", resp.Body, want)
 	}
@@ -297,7 +292,7 @@ func TestFetchProxyCredentials(t *testing.T) {
 
 	u.User = url.UserPassword("user", "wrong")
 	_, err := clientFor(target, Options{}).Fetch(context.Background(), Request{URL: target.URL, Proxy: u})
-	if err == nil || !strings.Contains(err.Error(), "refused CONNECT") {
+	if err == nil || !strings.Contains(err.Error(), "Proxy Authentication Required") {
 		t.Fatalf("wrong credentials: %v", err)
 	}
 	if strings.Contains(err.Error(), "wrong") {
@@ -308,13 +303,6 @@ func TestFetchProxyCredentials(t *testing.T) {
 func TestFetchProxyFailures(t *testing.T) {
 	target := newTLSServer(t, true, http.HandlerFunc(echo))
 	ctx := context.Background()
-
-	garbage := newConnectProxy(t)
-	garbage.garbage = true
-	if _, err := clientFor(target, Options{}).Fetch(ctx, Request{URL: target.URL, Proxy: garbage.URL()}); err == nil ||
-		!strings.Contains(err.Error(), "sent data before") {
-		t.Fatalf("garbage after CONNECT: %v", err)
-	}
 
 	dead := &url.URL{Scheme: "http", Host: closedAddr(t)}
 	if _, err := clientFor(target, Options{}).Fetch(ctx, Request{URL: target.URL, Proxy: dead}); err == nil {
@@ -400,7 +388,7 @@ func TestFetchRequestErrors(t *testing.T) {
 func TestFetchUntrustedCertificate(t *testing.T) {
 	srv := newTLSServer(t, true, http.HandlerFunc(echo))
 	_, err := New(Options{}).Fetch(context.Background(), Request{URL: srv.URL})
-	if err == nil || !strings.Contains(err.Error(), "TLS handshake") {
+	if err == nil || !strings.Contains(err.Error(), "certificate") {
 		t.Fatalf("untrusted certificate: %v", err)
 	}
 	if _, err := New(Options{InsecureSkipVerify: true}).Fetch(context.Background(), Request{URL: srv.URL}); err != nil {
@@ -419,31 +407,6 @@ func TestFetchTimeout(t *testing.T) {
 	_, err := New(Options{Timeout: 200 * time.Millisecond}).Fetch(context.Background(), Request{URL: srv.URL})
 	if err == nil || !strings.Contains(err.Error(), "reading") {
 		t.Fatalf("body read timeout: %v", err)
-	}
-}
-
-func TestUConnReportsTLSStateToNetHTTP(t *testing.T) {
-	srv := newTLSServer(t, true, http.HandlerFunc(echo))
-	c := clientFor(srv, Options{})
-	d := &dialer{cfg: transportConfig{
-		hello:               Chrome.Hello,
-		dialTimeout:         time.Second,
-		tlsHandshakeTimeout: time.Second,
-		rootCAs:             c.opts.RootCAs,
-	}}
-	u, _ := url.Parse(srv.URL)
-	conn, err := d.dialTLS(context.Background(), "tcp", canonicalAddr(u))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer conn.Close()
-	st, ok := conn.(interface{ ConnectionState() tls.ConnectionState })
-	if !ok {
-		t.Fatal("connection does not offer a crypto/tls ConnectionState, so net/http cannot see ALPN")
-	}
-	cs := st.ConnectionState()
-	if cs.NegotiatedProtocol != "h2" || !cs.HandshakeComplete || len(cs.PeerCertificates) == 0 || cs.Version != tls.VersionTLS13 {
-		t.Fatalf("state %+v", cs)
 	}
 }
 
@@ -467,39 +430,6 @@ func TestCloseIdleConnections(t *testing.T) {
 	}
 }
 
-func TestCanonicalAddr(t *testing.T) {
-	for in, want := range map[string]string{
-		"https://example.com":     "example.com:443",
-		"http://example.com":      "example.com:80",
-		"socks5://127.0.0.1":      "127.0.0.1:1080",
-		"socks5h://proxy":         "proxy:1080",
-		"http://example.com:8080": "example.com:8080",
-	} {
-		u, _ := url.Parse(in)
-		if got := canonicalAddr(u); got != want {
-			t.Errorf("canonicalAddr(%s) = %s, want %s", in, got, want)
-		}
-	}
-}
-
-func TestProfiles(t *testing.T) {
-	if len(Profiles()) != 3 {
-		t.Fatalf("got %d profiles", len(Profiles()))
-	}
-	for _, p := range Profiles() {
-		got, ok := ProfileByName(strings.ToUpper(p.Name))
-		if !ok || got.Name != p.Name || got.UserAgent() == "" {
-			t.Fatalf("ProfileByName(%s) = %v, %v", p.Name, got.Name, ok)
-		}
-	}
-	if _, ok := ProfileByName("lynx"); ok {
-		t.Fatal("unknown profile found")
-	}
-	if (Profile{}).UserAgent() != "" {
-		t.Fatal("empty profile has a User-Agent")
-	}
-}
-
 func TestAcceptLanguage(t *testing.T) {
 	for in, want := range map[string]string{
 		"":                "",
@@ -513,5 +443,57 @@ func TestAcceptLanguage(t *testing.T) {
 		if got := AcceptLanguage(in); got != want {
 			t.Errorf("AcceptLanguage(%q) = %q, want %q", in, got, want)
 		}
+	}
+}
+
+func TestDefaultProfileIsHonest(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		for name := range r.Header {
+			if strings.HasPrefix(strings.ToLower(name), "sec-") {
+				t.Errorf("browser-only header %s sent", name)
+			}
+		}
+		_, _ = io.WriteString(w, r.UserAgent())
+	}))
+	defer srv.Close()
+	if got := string(mustFetch(t, New(Options{}), Request{URL: srv.URL}).Body); got != DefaultUserAgent {
+		t.Fatalf("default User-Agent %q, want %q", got, DefaultUserAgent)
+	}
+	if DefaultUserAgent != "forage/0.2 (+https://github.com/pigfox/forage)" {
+		t.Fatalf("DefaultUserAgent changed: %q", DefaultUserAgent)
+	}
+	for _, h := range DefaultProfile.Headers {
+		if strings.Contains(h.Value, "Mozilla") || strings.Contains(h.Value, "Chrome") {
+			t.Fatalf("default profile imitates a browser: %s: %s", h.Name, h.Value)
+		}
+	}
+	if (Profile{}).UserAgent() != "" {
+		t.Fatal("empty profile has a User-Agent")
+	}
+}
+
+func TestUserAgentOverride(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(echo))
+	defer srv.Close()
+	const mine = "examplebot/1.0 (+mailto:ops@example.com)"
+	custom := DefaultProfile.WithUserAgent(mine)
+	if custom.UserAgent() != mine || DefaultProfile.UserAgent() != DefaultUserAgent {
+		t.Fatalf("WithUserAgent: %q, default now %q", custom.UserAgent(), DefaultProfile.UserAgent())
+	}
+	if len(custom.Headers) != len(DefaultProfile.Headers) {
+		t.Fatalf("WithUserAgent duplicated the header: %v", custom.Headers)
+	}
+	if got := string(mustFetch(t, New(Options{Profile: custom}), Request{URL: srv.URL}).Body); !strings.HasPrefix(got, "HTTP/1.1|"+mine+"|") {
+		t.Fatalf("client default profile: %q", got)
+	}
+	if got := string(mustFetch(t, New(Options{}), Request{URL: srv.URL, Profile: &custom}).Body); !strings.HasPrefix(got, "HTTP/1.1|"+mine+"|") {
+		t.Fatalf("per-request profile: %q", got)
+	}
+	got := string(mustFetch(t, New(Options{}), Request{URL: srv.URL, Header: http.Header{"User-Agent": {mine}}}).Body)
+	if !strings.HasPrefix(got, "HTTP/1.1|"+mine+"|") {
+		t.Fatalf("per-request header: %q", got)
+	}
+	if p := (Profile{}).WithUserAgent(mine); len(p.Headers) != 1 || p.UserAgent() != mine {
+		t.Fatalf("WithUserAgent on an empty profile: %+v", p)
 	}
 }

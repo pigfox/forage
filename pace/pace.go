@@ -164,19 +164,20 @@ func (p Policy) Attempts() int {
 }
 
 // ShouldRetry reports whether an attempt that ended this way is worth
-// repeating: on a network error (but not a canceled context), a 429 or
-// 5xx, or a block or captcha. A 404 is never retried, whatever else is
-// true of it.
+// repeating: on a network error (but not a canceled context), or a 429 or
+// 5xx that was not detected as a block. A block or captcha is never
+// retried: the site has said no, and asking again is not the answer. A 404
+// is never retried either.
 func (p Policy) ShouldRetry(status int, outcome detect.Outcome, err error) bool {
 	if err != nil {
 		return !errors.Is(err, context.Canceled)
 	}
 	switch {
+	case outcome == detect.Blocked, outcome == detect.Captcha:
+		return false
 	case status == http.StatusNotFound:
 		return false
 	case status == http.StatusTooManyRequests, status >= 500:
-		return true
-	case outcome == detect.Blocked, outcome == detect.Captcha:
 		return true
 	}
 	return false

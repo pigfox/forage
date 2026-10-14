@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -55,7 +56,7 @@ func newClient(t *testing.T, cfg Config) (*Client, *recorder, *metrics.Memory) {
 	if cfg.Pool == nil {
 		// One identity, as in the default, but cooling for a millisecond
 		// rather than a minute so a strike does not stall the test.
-		cfg.Pool, _ = session.NewPool(session.Config{Profiles: []fetch.Profile{fetch.Chrome}, Cooldown: time.Millisecond})
+		cfg.Pool, _ = session.NewPool(session.Config{Cooldown: time.Millisecond})
 	}
 	if cfg.Retry.Backoff.Base == 0 {
 		cfg.Retry.Backoff = pace.Backoff{Base: time.Second, Jitter: -1}
@@ -138,9 +139,9 @@ func TestGetPlainPage(t *testing.T) {
 	}
 }
 
-func TestGetRetriesRateLimitHonoringRetryAfter(t *testing.T) {
+func TestGetRetriesServerErrorHonoringRetryAfter(t *testing.T) {
 	s := newSite(t, map[string][]reply{"/p": {
-		{429, "slow down", map[string]string{"Retry-After": "7"}},
+		{503, "busy", map[string]string{"Retry-After": "7"}},
 		{200, article, nil},
 	}})
 	c, r, m := newClient(t, Config{})
@@ -152,8 +153,176 @@ func TestGetRetriesRateLimitHonoringRetryAfter(t *testing.T) {
 		t.Fatalf("slept %v, want the server's 7s", r.delays)
 	}
 	host := strings.TrimPrefix(s.URL, "http://")
-	if got := m.Host(host); got.Requests != 2 || got.Blocks != 1 {
+	if got := m.Host(host); got.Requests != 2 || got.Blocks != 0 {
 		t.Fatalf("metrics %+v", got)
+	}
+}
+
+func TestBlockStopsTheHost(t *testing.T) {
+	s := newSite(t, map[string][]reply{
+		"/p": {{403, blockPage, nil}, {200, article, nil}},
+		"/q": {{200, article, nil}},
+	})
+	pool, _ := session.NewPool(session.Config{Size: 3, MaxStrikes: 5})
+	c, r, m := newClient(t, Config{Pool: pool, Retry: pace.Policy{MaxAttempts: 3}})
+	ctx := context.Background()
+	res, err := c.Get(ctx, s.URL+"/p")
+	var be *BlockedError
+	if !errors.As(err, &be) || !errors.Is(err, ErrHostBlocked) {
+		t.Fatalf("a block was not reported as one: %v", err)
+	}
+	host := strings.TrimPrefix(s.URL, "http://")
+	if be.Host != host || be.URL != s.URL+"/p" || be.Status != 403 || be.Outcome != detect.Blocked ||
+		be.At.Location() != time.UTC || !strings.Contains(be.Error(), "no further requests") {
+		t.Fatalf("block %+v: %v", be, be)
+	}
+	if res == nil || res.Outcome != detect.Blocked || res.Attempts != 1 || len(r.delays) != 0 {
+		t.Fatalf("the blocked page was retried or not returned: %+v, slept %v", res, r.delays)
+	}
+	if s.count("/p") != 1 || m.Total().Blocks != 1 {
+		t.Fatalf("hits %d, blocks %d", s.count("/p"), m.Total().Blocks)
+	}
+	struck := 0
+	for _, h := range pool.Health() {
+		struck += h.Strikes
+	}
+	if struck != 1 {
+		t.Fatalf("strikes %v", pool.Health())
+	}
+
+	// Every later request to the host stops before anything is sent,
+	// whichever identity would have carried it.
+	for _, path := range []string{"/p", "/q", "/robots.txt"} {
+		res, err := c.Get(ctx, s.URL+path)
+		if res != nil || !errors.Is(err, ErrHostBlocked) {
+			t.Fatalf("%s after a block: %+v, %v", path, res, err)
+		}
+	}
+	if s.count("/p") != 1 || s.count("/q") != 0 || s.count("/robots.txt") != 1 {
+		t.Fatalf("requests reached a blocked host: %v", s.hits)
+	}
+	if got := c.BlockedHosts(); len(got) != 1 || got[0] != *be {
+		t.Fatalf("BlockedHosts %+v", got)
+	}
+
+	// Other hosts are not affected.
+	other := newSite(t, map[string][]reply{"/q": {{200, article, nil}}})
+	if res, err := c.Get(ctx, other.URL+"/q"); err != nil || res.Outcome != detect.OK {
+		t.Fatalf("other host: %+v, %v", res, err)
+	}
+}
+
+func TestRateLimitDetectedAsABlockStopsTheHost(t *testing.T) {
+	s := newSite(t, map[string][]reply{"/p": {
+		{429, "slow down", map[string]string{"Retry-After": "7"}},
+		{200, article, nil},
+	}})
+	c, r, _ := newClient(t, Config{})
+	res, err := c.Get(context.Background(), s.URL+"/p")
+	if !errors.Is(err, ErrHostBlocked) || res == nil || res.Status != 429 || len(r.delays) != 0 || s.count("/p") != 1 {
+		t.Fatalf("got %+v, %v, slept %v", res, err, r.delays)
+	}
+}
+
+func TestCaptchaStopsTheHost(t *testing.T) {
+	s := newSite(t, map[string][]reply{"/p": {{200, captchaPage, nil}, {200, article, nil}}})
+	pool, _ := session.NewPool(session.Config{Size: 2})
+	c, _, m := newClient(t, Config{Pool: pool})
+	res, err := c.Get(context.Background(), s.URL+"/p")
+	var be *BlockedError
+	if !errors.As(err, &be) || be.Outcome != detect.Captcha || res.Outcome != detect.Captcha || s.count("/p") != 1 {
+		t.Fatalf("got %+v, %v", res, err)
+	}
+	first := pool.Health()[0]
+	if m.Identity(first.ID).Captchas != 1 || first.Strikes != 1 || res.Identity.ID != first.ID {
+		t.Fatalf("captcha not charged to the identity that met it: %+v %+v", m.Identity(first.ID), first)
+	}
+	if _, err := c.Get(context.Background(), s.URL+"/p"); !errors.Is(err, ErrHostBlocked) || s.count("/p") != 1 {
+		t.Fatalf("a second identity was sent to a challenged host: %v", err)
+	}
+}
+
+func TestBlockFromAnotherRequestStopsRetries(t *testing.T) {
+	var c *Client
+	var hits sync.Map
+	f := fetcherFunc(func(_ context.Context, req fetch.Request) (*fetch.Response, error) {
+		n, _ := hits.LoadOrStore(req.URL, new(atomic.Int64))
+		n.(*atomic.Int64).Add(1)
+		if strings.HasSuffix(req.URL, "/b") {
+			return &fetch.Response{URL: req.URL, Status: 403, Body: []byte(blockPage)}, nil
+		}
+		return &fetch.Response{URL: req.URL, Status: 503, Body: []byte("busy")}, nil
+	})
+	c, _, _ = newClient(t, Config{HTTP: f, IgnoreRobots: true})
+	// While /a backs off, a request to /b on the same host is blocked.
+	c.sleep = func(ctx context.Context, _ time.Duration) error {
+		if _, err := c.Get(ctx, "https://shop.example/b"); !errors.Is(err, ErrHostBlocked) {
+			t.Errorf("/b: %v", err)
+		}
+		return nil
+	}
+	res, err := c.Get(context.Background(), "https://shop.example/a")
+	if !errors.Is(err, ErrHostBlocked) || res == nil || res.Status != 503 || res.Attempts != 1 {
+		t.Fatalf("got %+v, %v", res, err)
+	}
+	if n, _ := hits.Load("https://shop.example/a"); n.(*atomic.Int64).Load() != 1 {
+		t.Fatalf("/a was retried after the host blocked: %d", n.(*atomic.Int64).Load())
+	}
+}
+
+func TestGetStopsWhenEveryIdentityIsRetired(t *testing.T) {
+	s := newSite(t, map[string][]reply{"/p": {{200, captchaPage, nil}}})
+	pool, _ := session.NewPool(session.Config{MaxStrikes: 1})
+	c, _, _ := newClient(t, Config{Pool: pool})
+	if _, err := c.Get(context.Background(), s.URL+"/p"); !errors.Is(err, ErrHostBlocked) {
+		t.Fatalf("first get: %v", err)
+	}
+	other := newSite(t, map[string][]reply{"/p": {{200, article, nil}}})
+	res, err := c.Get(context.Background(), other.URL+"/p")
+	if !errors.Is(err, session.ErrExhausted) || res != nil {
+		t.Fatalf("got %+v, %v", res, err)
+	}
+}
+
+func TestUserAgent(t *testing.T) {
+	var mu sync.Mutex
+	var agents []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		agents = append(agents, r.URL.Path+" "+r.UserAgent())
+		mu.Unlock()
+		_, _ = io.WriteString(w, article)
+	}))
+	defer srv.Close()
+	c, _, _ := newClient(t, Config{})
+	if _, err := c.Get(context.Background(), srv.URL+"/p"); err != nil {
+		t.Fatal(err)
+	}
+	const mine = "examplebot/1.0 (+mailto:ops@example.com)"
+	c, _, _ = newClient(t, Config{UserAgent: mine})
+	if _, err := c.Get(context.Background(), srv.URL+"/p"); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{
+		"/robots.txt " + fetch.DefaultUserAgent, "/p " + fetch.DefaultUserAgent,
+		"/robots.txt " + mine, "/p " + mine,
+	}
+	if strings.Join(agents, "\n") != strings.Join(want, "\n") {
+		t.Fatalf("User-Agents sent:\n%s\nwant:\n%s", strings.Join(agents, "\n"), strings.Join(want, "\n"))
+	}
+}
+
+// TestGoModuleHasNoFingerprintLibrary keeps uTLS out of the module: forage
+// identifies itself and does not imitate a browser's TLS handshake.
+func TestGoModuleHasNoFingerprintLibrary(t *testing.T) {
+	for _, name := range []string{"go.mod", "go.sum"} {
+		data, err := os.ReadFile(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(data), "refraction-networking/utls") {
+			t.Fatalf("%s mentions refraction-networking/utls", name)
+		}
 	}
 }
 
@@ -175,54 +344,6 @@ func TestGetNeverRetriesNotFound(t *testing.T) {
 	res, err := c.Get(context.Background(), s.URL+"/gone")
 	if err != nil || res.Status != 404 || res.Attempts != 1 || len(r.delays) != 0 {
 		t.Fatalf("got %+v, %v, slept %v", res, err, r.delays)
-	}
-}
-
-func TestGetGivesUpOnPersistentBlockAndReturnsTheLastPage(t *testing.T) {
-	s := newSite(t, map[string][]reply{"/p": {{403, blockPage, nil}}})
-	pool, _ := session.NewPool(session.Config{Size: 3, MaxStrikes: 5})
-	c, _, m := newClient(t, Config{Pool: pool, Retry: pace.Policy{MaxAttempts: 3}})
-	res, err := c.Get(context.Background(), s.URL+"/p")
-	if err != nil || res.Outcome != detect.Blocked || res.Attempts != 3 {
-		t.Fatalf("got %+v, %v", res, err)
-	}
-	if got := m.Total().Blocks; got != 3 {
-		t.Fatalf("blocks counted %d", got)
-	}
-	// Each attempt used a fresh identity, and each took a strike.
-	struck := 0
-	for _, h := range pool.Health() {
-		struck += h.Strikes
-	}
-	if struck != 3 {
-		t.Fatalf("strikes %v", pool.Health())
-	}
-}
-
-func TestGetCaptchaIsCountedPerIdentity(t *testing.T) {
-	s := newSite(t, map[string][]reply{"/p": {{200, captchaPage, nil}, {200, article, nil}}})
-	pool, _ := session.NewPool(session.Config{Size: 2})
-	c, _, m := newClient(t, Config{Pool: pool})
-	res, err := c.Get(context.Background(), s.URL+"/p")
-	if err != nil || res.Outcome != detect.OK {
-		t.Fatalf("got %+v, %v", res, err)
-	}
-	first := pool.Health()[0]
-	if m.Identity(first.ID).Captchas != 1 || first.Strikes != 1 {
-		t.Fatalf("captcha not charged to the first identity: %+v %+v", m.Identity(first.ID), first)
-	}
-	if res.Identity.ID == first.ID {
-		t.Fatal("the challenged identity was reused while cooling down")
-	}
-}
-
-func TestGetStopsWhenEveryIdentityIsRetired(t *testing.T) {
-	s := newSite(t, map[string][]reply{"/p": {{200, captchaPage, nil}}})
-	pool, _ := session.NewPool(session.Config{MaxStrikes: 1})
-	c, _, _ := newClient(t, Config{Pool: pool})
-	res, err := c.Get(context.Background(), s.URL+"/p")
-	if !errors.Is(err, session.ErrExhausted) || res == nil || res.Outcome != detect.Captcha {
-		t.Fatalf("got %+v, %v", res, err)
 	}
 }
 
@@ -418,21 +539,27 @@ func TestBrowserFallbackForJavaScriptPages(t *testing.T) {
 	}
 }
 
-func TestBrowserOnBlock(t *testing.T) {
-	s := newSite(t, map[string][]reply{"/p": {{403, blockPage, nil}}})
+func TestBlockedPageNeverGoesToTheBrowser(t *testing.T) {
+	// A challenge page is mostly script, so it would look like it needs
+	// JavaScript; it still must not be handed to the browser.
+	s := newSite(t, map[string][]reply{
+		"/p": {{403, blockPage, nil}},
+		"/c": {{200, captchaPage, nil}},
+	})
+	var browserCalls atomic.Int64
 	fake := fetcherFunc(func(_ context.Context, req fetch.Request) (*fetch.Response, error) {
+		browserCalls.Add(1)
 		return &fetch.Response{URL: req.URL, Status: 200, Body: []byte(article)}, nil
 	})
-	c, _, _ := newClient(t, Config{Browser: fake, BrowserOnBlock: true})
-	res, err := c.Get(context.Background(), s.URL+"/p")
-	if err != nil || res.Via != ViaBrowser || res.Outcome != detect.OK || res.Attempts != 1 {
-		t.Fatalf("got %+v, %v", res, err)
+	for _, path := range []string{"/p", "/c"} {
+		c, _, _ := newClient(t, Config{Browser: fake, NeedsJS: func(detect.Page) bool { return true }})
+		res, err := c.Get(context.Background(), s.URL+path)
+		if !errors.Is(err, ErrHostBlocked) || res.Via != ViaHTTP || res.Outcome == detect.OK {
+			t.Fatalf("%s: got %+v, %v", path, res, err)
+		}
 	}
-
-	// Without BrowserOnBlock, a block stays a block.
-	c, _, _ = newClient(t, Config{Browser: fake, Retry: pace.Policy{MaxAttempts: 1}})
-	if res, _ := c.Get(context.Background(), s.URL+"/p"); res.Via != ViaHTTP || res.Outcome != detect.Blocked {
-		t.Fatalf("got %+v", res)
+	if browserCalls.Load() != 0 {
+		t.Fatalf("browser called %d times for blocked pages", browserCalls.Load())
 	}
 }
 
@@ -501,9 +628,6 @@ func TestGetRejectsBadURLs(t *testing.T) {
 }
 
 func TestNewDefaultsAndValidation(t *testing.T) {
-	if _, err := New(Config{BrowserOnBlock: true}); err == nil {
-		t.Fatal("BrowserOnBlock without a Browser accepted")
-	}
 	c, err := New(Config{})
 	if err != nil {
 		t.Fatal(err)
@@ -517,7 +641,7 @@ func TestNewDefaultsAndValidation(t *testing.T) {
 }
 
 // TestEndToEndOverTLS uses the real HTTP client, so the request leaves with
-// a browser TLS fingerprint and HTTP/2.
+// Go's own TLS stack and HTTP/2.
 func TestEndToEndOverTLS(t *testing.T) {
 	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/robots.txt" {
@@ -566,4 +690,18 @@ type fetcherFunc func(context.Context, fetch.Request) (*fetch.Response, error)
 
 func (f fetcherFunc) Fetch(ctx context.Context, req fetch.Request) (*fetch.Response, error) {
 	return f(ctx, req)
+}
+
+func TestBlockedHostsKeepsTheFirstBlockAndSorts(t *testing.T) {
+	c, _, _ := newClient(t, Config{})
+	first := c.stopHost("b.example", &Result{URL: "https://b.example/1", Status: 403, Outcome: detect.Blocked})
+	// Two requests blocked at once: the second report returns the first.
+	if again := c.stopHost("b.example", &Result{URL: "https://b.example/2", Status: 200, Outcome: detect.Captcha}); again != first {
+		t.Fatalf("second block replaced the first: %+v", again)
+	}
+	_ = c.stopHost("a.example", &Result{URL: "https://a.example/", Status: 999, Outcome: detect.Blocked})
+	got := c.BlockedHosts()
+	if len(got) != 2 || got[0].Host != "a.example" || got[1].URL != "https://b.example/1" {
+		t.Fatalf("BlockedHosts %+v", got)
+	}
 }

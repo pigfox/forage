@@ -56,29 +56,29 @@ func TestZeroConfigIsOneDirectIdentity(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if id.Proxy != nil || id.Profile.Name != "chrome" || id.Language != "en-US" || id.Timezone != "" || id.Jar == nil {
+	if id.Proxy != nil || id.Profile.UserAgent() != fetch.DefaultUserAgent || id.Language != "en-US" || id.Timezone != "" || id.Jar == nil {
 		t.Fatalf("identity %+v", id)
 	}
-	if id.ID != "0-chrome-direct" {
+	if id.ID != "0-forage-direct" {
 		t.Fatalf("id %q", id.ID)
 	}
 }
 
-func TestIdentitiesSpreadOverTheLists(t *testing.T) {
+func TestIdentitiesSpreadOverProxiesWithOneProfile(t *testing.T) {
 	p1, _ := url.Parse("http://user:secret@p1.example:8080")
 	p2, _ := url.Parse("socks5://p2.example:1080")
 	p, _ := newTestPool(t, Config{
-		Proxies:   []*url.URL{p1, p2},
-		Profiles:  []fetch.Profile{fetch.Firefox},
-		Languages: []string{"de-DE", "fr-FR", "es-ES"},
-		Timezones: []string{"Europe/Berlin"},
-		Size:      4,
+		Proxies:  []*url.URL{p1, p2},
+		Profile:  fetch.Profile{Name: "examplebot", Headers: []fetch.Header{{Name: "User-Agent", Value: "examplebot/1.0"}}},
+		Language: "de-DE",
+		Timezone: "Europe/Berlin",
+		Size:     4,
 	})
 	h := p.Health()
 	if len(h) != 4 {
 		t.Fatalf("size %d", len(h))
 	}
-	want := []string{"0-firefox-p1.example:8080", "1-firefox-p2.example:1080", "2-firefox-p1.example:8080", "3-firefox-p2.example:1080"}
+	want := []string{"0-examplebot-p1.example:8080", "1-examplebot-p2.example:1080", "2-examplebot-p1.example:8080", "3-examplebot-p2.example:1080"}
 	for i, hh := range h {
 		if hh.ID != want[i] {
 			t.Errorf("id %d = %q, want %q", i, hh.ID, want[i])
@@ -88,7 +88,7 @@ func TestIdentitiesSpreadOverTheLists(t *testing.T) {
 		}
 	}
 	e := p.entries[2].id
-	if e.Proxy != p1 || e.Language != "es-ES" || e.Timezone != "Europe/Berlin" {
+	if e.Proxy != p1 || e.Language != "de-DE" || e.Profile.UserAgent() != "examplebot/1.0" || e.Timezone != "Europe/Berlin" {
 		t.Fatalf("identity 2: %+v", e)
 	}
 	if p.entries[0].id.Jar == p.entries[1].id.Jar {
@@ -115,7 +115,7 @@ func TestNewPoolRejectsBadConfig(t *testing.T) {
 }
 
 func TestApply(t *testing.T) {
-	p, _ := newTestPool(t, Config{Timezones: []string{"Asia/Tokyo"}, Languages: []string{"ja-JP"}})
+	p, _ := newTestPool(t, Config{Timezone: "Asia/Tokyo", Language: "ja-JP"})
 	id, _ := p.Acquire(context.Background())
 	req := id.Apply(fetch.Request{URL: "https://example.com/"})
 	if req.URL != "https://example.com/" || req.Profile.Name != id.Profile.Name || req.Jar != id.Jar ||

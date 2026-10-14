@@ -1,11 +1,10 @@
-// Package fetch is an HTTP client that presents a real browser's TLS
-// fingerprint and headers.
+// Package fetch is a plain HTTP client that identifies itself honestly.
 //
-// The TLS handshake is performed with uTLS, so the ClientHello a server sees
-// is the one the chosen browser sends; the request then carries the header
-// set the same browser sends. HTTP/2 is used when the server offers it,
-// gzip, deflate, Brotli and zstd bodies are decoded, cookies are kept in a
-// jar, and each request may name its own proxy (http or socks5).
+// Requests go out through Go's standard net/http transport and TLS stack,
+// with forage's own User-Agent unless the caller sets another. Nothing here
+// imitates a browser. HTTP/2 is used when the server offers it, gzip,
+// deflate, Brotli and zstd bodies are decoded, cookies are kept in a jar,
+// and each request may name its own proxy (http, https or socks5).
 //
 // Fetcher is the interface the rest of forage depends on. The browser
 // package implements it with headless Chrome, so a caller can swap one for
@@ -40,11 +39,12 @@ type Request struct {
 	Header http.Header
 	Body   []byte
 
-	// Profile selects the TLS fingerprint and header set. Nil uses the
+	// Profile is the header set sent with the request. Nil uses the
 	// fetcher's default profile.
 	Profile *Profile
-	// Proxy routes this request through an http or socks5 proxy. Nil uses
-	// the fetcher's default, which is a direct connection unless set.
+	// Proxy routes this request through an http, https or socks5 proxy.
+	// Nil uses the fetcher's default, which is a direct connection unless
+	// set.
 	Proxy *url.URL
 	// Jar holds cookies for this request. Nil uses the fetcher's own jar.
 	Jar http.CookieJar
@@ -66,7 +66,7 @@ type Response struct {
 
 // Options configures a Client. The zero value is usable.
 type Options struct {
-	// Profile is the default profile. The zero value means Chrome.
+	// Profile is the default profile. The zero value means DefaultProfile.
 	Profile Profile
 	// Proxy is the default proxy, nil for a direct connection.
 	Proxy *url.URL
@@ -88,8 +88,8 @@ type Options struct {
 	InsecureSkipVerify bool
 }
 
-// Client is a Fetcher that speaks HTTP with a browser's TLS fingerprint. It
-// is safe for concurrent use.
+// Client is a Fetcher over Go's standard HTTP stack. It is safe for
+// concurrent use.
 type Client struct {
 	opts Options
 
@@ -100,10 +100,14 @@ type Client struct {
 // ErrUnsupportedScheme is returned for URLs that are not http or https.
 var ErrUnsupportedScheme = errors.New("fetch: URL scheme must be http or https")
 
+// ErrUnsupportedProxy is returned for a proxy whose scheme is not http,
+// https, socks5 or socks5h.
+var ErrUnsupportedProxy = errors.New("fetch: proxy scheme must be http, https, socks5 or socks5h")
+
 // New returns a Client with the given options.
 func New(opts Options) *Client {
-	if opts.Profile.Name == "" {
-		opts.Profile = Chrome
+	if opts.Profile.Name == "" && len(opts.Profile.Headers) == 0 {
+		opts.Profile = DefaultProfile
 	}
 	if opts.Jar == nil {
 		opts.Jar, _ = cookiejar.New(nil) // cookiejar.New never fails without options
@@ -149,6 +153,13 @@ func (c *Client) Fetch(ctx context.Context, req Request) (*Response, error) {
 	if req.Proxy != nil {
 		proxyURL = req.Proxy
 	}
+	if proxyURL != nil {
+		switch proxyURL.Scheme {
+		case "http", "https", "socks5", "socks5h":
+		default:
+			return nil, fmt.Errorf("%w: %s", ErrUnsupportedProxy, proxyURL.Redacted())
+		}
+	}
 	jar := c.opts.Jar
 	if req.Jar != nil {
 		jar = req.Jar
@@ -173,7 +184,7 @@ func (c *Client) Fetch(ctx context.Context, req Request) (*Response, error) {
 	}
 
 	hc := &http.Client{
-		Transport:     c.transportFor(profile, proxyURL),
+		Transport:     c.transportFor(proxyURL),
 		Jar:           jar,
 		Timeout:       c.opts.Timeout,
 		CheckRedirect: c.checkRedirect,
@@ -211,12 +222,13 @@ func (c *Client) checkRedirect(_ *http.Request, via []*http.Request) error {
 	return nil
 }
 
-// transportFor returns the transport for a profile and proxy pair, creating
-// it on first use so connections are pooled per identity.
-func (c *Client) transportFor(p Profile, proxyURL *url.URL) *http.Transport {
-	key := p.Name + "|" + p.Hello.Str()
+// transportFor returns the transport for a proxy (nil for a direct
+// connection), creating it on first use so connections are pooled per
+// route.
+func (c *Client) transportFor(proxyURL *url.URL) *http.Transport {
+	key := "direct"
 	if proxyURL != nil {
-		key += "|" + proxyURL.String()
+		key = proxyURL.String()
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -224,7 +236,6 @@ func (c *Client) transportFor(p Profile, proxyURL *url.URL) *http.Transport {
 		return t
 	}
 	t := newTransport(transportConfig{
-		hello:               p.Hello,
 		proxy:               proxyURL,
 		dialTimeout:         c.opts.DialTimeout,
 		tlsHandshakeTimeout: c.opts.TLSHandshakeTimeout,

@@ -1,30 +1,39 @@
 package fetch
 
 import (
+	"slices"
 	"strings"
-
-	utls "github.com/refraction-networking/utls"
 )
 
-// Header is one request header. Profiles hold headers as an ordered list so
-// that a profile reads the way the browser it copies sends them.
+// DefaultUserAgent is the User-Agent forage sends unless the caller sets
+// another. It names forage and links to its source, so a site operator who
+// sees it in a log can tell what made the request.
+const DefaultUserAgent = "forage/0.2 (+https://github.com/pigfox/forage)"
+
+// Header is one request header.
 type Header struct {
 	Name  string
 	Value string
 }
 
-// Profile pairs a TLS ClientHello fingerprint with the request headers the
-// same browser sends. A request that presents Chrome's handshake with
-// Firefox's headers is easier to spot than either alone, so the two travel
-// together.
-//
-// The built-in profiles are snapshots of one browser version each; the
-// User-Agent names the version whose handshake uTLS reproduces. Callers who
-// need a different version build their own Profile.
+// Profile is a named set of request headers sent with every request that
+// uses it. It does not imitate any browser: the default profile identifies
+// forage, and a caller who wants a different User-Agent (their own crawler
+// name and contact address, say) builds one with WithUserAgent.
 type Profile struct {
 	Name    string
-	Hello   utls.ClientHelloID
 	Headers []Header
+}
+
+// DefaultProfile is the profile used when none is given: forage's own
+// User-Agent, plus the Accept and Accept-Encoding the client can handle.
+var DefaultProfile = Profile{
+	Name: "forage",
+	Headers: []Header{
+		{"User-Agent", DefaultUserAgent},
+		{"Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"},
+		{"Accept-Encoding", "gzip, deflate, br, zstd"},
+	},
 }
 
 // UserAgent returns the profile's User-Agent header, or "" if it has none.
@@ -37,73 +46,14 @@ func (p Profile) UserAgent() string {
 	return ""
 }
 
-// Chrome is desktop Chrome 133 on Windows.
-var Chrome = Profile{
-	Name:  "chrome",
-	Hello: utls.HelloChrome_133,
-	Headers: []Header{
-		{"sec-ch-ua", `"Not(A:Brand";v="99", "Google Chrome";v="133", "Chromium";v="133"`},
-		{"sec-ch-ua-mobile", "?0"},
-		{"sec-ch-ua-platform", `"Windows"`},
-		{"Upgrade-Insecure-Requests", "1"},
-		{"User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36"},
-		{"Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7"},
-		{"Sec-Fetch-Site", "none"},
-		{"Sec-Fetch-Mode", "navigate"},
-		{"Sec-Fetch-User", "?1"},
-		{"Sec-Fetch-Dest", "document"},
-		{"Accept-Encoding", "gzip, deflate, br, zstd"},
-		{"Accept-Language", "en-US,en;q=0.9"},
-		{"Priority", "u=0, i"},
-	},
-}
-
-// Firefox is desktop Firefox 120 on Windows.
-var Firefox = Profile{
-	Name:  "firefox",
-	Hello: utls.HelloFirefox_120,
-	Headers: []Header{
-		{"User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:120.0) Gecko/20100101 Firefox/120.0"},
-		{"Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8"},
-		{"Accept-Language", "en-US,en;q=0.5"},
-		{"Accept-Encoding", "gzip, deflate, br"},
-		{"Upgrade-Insecure-Requests", "1"},
-		{"Sec-Fetch-Dest", "document"},
-		{"Sec-Fetch-Mode", "navigate"},
-		{"Sec-Fetch-Site", "none"},
-		{"Sec-Fetch-User", "?1"},
-	},
-}
-
-// Safari is Safari 16 on macOS.
-var Safari = Profile{
-	Name:  "safari",
-	Hello: utls.HelloSafari_16_0,
-	Headers: []Header{
-		{"Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"},
-		{"Sec-Fetch-Site", "none"},
-		{"Accept-Encoding", "gzip, deflate, br"},
-		{"Sec-Fetch-Mode", "navigate"},
-		{"User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.0 Safari/605.1.15"},
-		{"Accept-Language", "en-US,en;q=0.9"},
-		{"Sec-Fetch-Dest", "document"},
-	},
-}
-
-// Profiles returns the built-in profiles: Chrome, Firefox and Safari.
-func Profiles() []Profile {
-	return []Profile{Chrome, Firefox, Safari}
-}
-
-// ProfileByName returns the built-in profile with the given name, ignoring
-// case.
-func ProfileByName(name string) (Profile, bool) {
-	for _, p := range Profiles() {
-		if strings.EqualFold(p.Name, name) {
-			return p, true
-		}
-	}
-	return Profile{}, false
+// WithUserAgent returns a copy of p whose User-Agent is userAgent. The
+// original profile is not changed.
+func (p Profile) WithUserAgent(userAgent string) Profile {
+	headers := slices.DeleteFunc(slices.Clone(p.Headers), func(h Header) bool {
+		return strings.EqualFold(h.Name, "User-Agent")
+	})
+	p.Headers = append([]Header{{"User-Agent", userAgent}}, headers...)
+	return p
 }
 
 // AcceptLanguage turns a language tag into an Accept-Language value:

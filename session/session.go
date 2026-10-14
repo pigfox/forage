@@ -1,6 +1,6 @@
-// Package session keeps a pool of identities — a proxy, a browser profile,
-// a cookie jar, a language and a timezone each — and tracks how well each
-// one is doing.
+// Package session keeps a pool of identities — a proxy (or a direct
+// connection) and a cookie jar each, all sending the same honest header
+// profile, language and timezone — and tracks how well each one is doing.
 //
 // Every identity has a health score between 0 and 1. A good response raises
 // it; a block or captcha lowers it, adds a strike and puts the identity on a
@@ -11,6 +11,11 @@
 // used among equals.
 //
 // A pool with no proxies is valid: its identities connect directly.
+//
+// Identities are not a way around blocks. Every identity sends the same
+// honest profile, so none of them poses as a different browser, and
+// forage.Client stops sending requests to a host after the first block or
+// challenge from it, whichever identity received it.
 package session
 
 import (
@@ -27,11 +32,11 @@ import (
 	"github.com/pigfox/forage/fetch"
 )
 
-// Identity is one persona a scraper presents.
+// Identity is one route and cookie jar a scraper uses.
 type Identity struct {
 	ID       string
-	Proxy    *url.URL // nil connects directly
-	Profile  fetch.Profile
+	Proxy    *url.URL      // nil connects directly
+	Profile  fetch.Profile // the pool's profile, the same for every identity
 	Jar      http.CookieJar
 	Language string
 	Timezone string
@@ -53,19 +58,22 @@ func (id *Identity) Apply(req fetch.Request) fetch.Request {
 }
 
 // Config sizes and tunes a Pool. The zero value is a pool of one direct
-// identity using the Chrome profile.
+// identity using fetch.DefaultProfile.
 type Config struct {
 	// Proxies to spread identities over. Empty means direct connections.
 	Proxies []*url.URL
-	// Profiles to spread identities over. Empty means all built-in ones.
-	Profiles []fetch.Profile
-	// Languages, such as "en-US". Empty means "en-US".
-	Languages []string
-	// Timezones, such as "America/New_York". Empty means none is set.
-	Timezones []string
+	// Profile is the header set every identity sends. A zero Profile means
+	// fetch.DefaultProfile. Identities never get different profiles, so
+	// one client never poses as several kinds of browser.
+	Profile fetch.Profile
+	// Language, such as "en-US". Empty means "en-US".
+	Language string
+	// Timezone, such as "America/New_York", used by the browser fetcher.
+	// Empty means none is set.
+	Timezone string
 	// Size is the number of identities. Zero means one per proxy, or one
-	// if there are no proxies. Identity i takes element i modulo the
-	// length of each list above.
+	// if there are no proxies. Identity i takes proxy i modulo the number
+	// of proxies.
 	Size int
 
 	// Cooldown is the pause after a first strike, doubling with each
@@ -122,11 +130,11 @@ func NewPool(cfg Config) (*Pool, error) {
 			return nil, fmt.Errorf("session: proxy %d is nil", i)
 		}
 	}
-	if len(cfg.Profiles) == 0 {
-		cfg.Profiles = fetch.Profiles()
+	if cfg.Profile.Name == "" && len(cfg.Profile.Headers) == 0 {
+		cfg.Profile = fetch.DefaultProfile
 	}
-	if len(cfg.Languages) == 0 {
-		cfg.Languages = []string{"en-US"}
+	if cfg.Language == "" {
+		cfg.Language = "en-US"
 	}
 	if cfg.Size == 0 {
 		cfg.Size = max(len(cfg.Proxies), 1)
@@ -145,9 +153,10 @@ func NewPool(cfg Config) (*Pool, error) {
 	for i := range cfg.Size {
 		jar, _ := cookiejar.New(nil) // never fails without options
 		id := &Identity{
-			Profile:  cfg.Profiles[i%len(cfg.Profiles)],
+			Profile:  cfg.Profile,
 			Jar:      jar,
-			Language: cfg.Languages[i%len(cfg.Languages)],
+			Language: cfg.Language,
+			Timezone: cfg.Timezone,
 			pool:     p,
 			index:    i,
 		}
@@ -155,9 +164,6 @@ func NewPool(cfg Config) (*Pool, error) {
 		if len(cfg.Proxies) > 0 {
 			id.Proxy = cfg.Proxies[i%len(cfg.Proxies)]
 			via = id.Proxy.Host // never the credentials
-		}
-		if len(cfg.Timezones) > 0 {
-			id.Timezone = cfg.Timezones[i%len(cfg.Timezones)]
 		}
 		id.ID = fmt.Sprintf("%d-%s-%s", i, id.Profile.Name, via)
 		p.entries = append(p.entries, &entry{id: id, score: 1})

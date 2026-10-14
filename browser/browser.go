@@ -23,7 +23,6 @@ import (
 	"sync"
 	"time"
 
-	cdpbrowser "github.com/chromedp/cdproto/browser"
 	"github.com/chromedp/cdproto/cdp"
 	"github.com/chromedp/cdproto/emulation"
 	cdpfetch "github.com/chromedp/cdproto/fetch"
@@ -106,7 +105,6 @@ func New(opts Options) (*Browser, error) {
 
 	allocOpts := append(chromedp.DefaultExecAllocatorOptions[:],
 		chromedp.ExecPath(opts.ExecPath),
-		chromedp.Flag("disable-blink-features", "AutomationControlled"),
 	)
 	if opts.NoSandbox {
 		allocOpts = append(allocOpts, chromedp.NoSandbox)
@@ -148,10 +146,9 @@ const snapshotJS = `({url: location.href, html: document.documentElement.outerHT
 
 // Fetch implements fetch.Fetcher. It loads req.URL in a new tab and returns
 // the rendered DOM. The request's language, timezone, extra headers, cookie
-// jar and proxy are applied; its Profile is not, because a Chrome engine
-// presenting another browser's identity is easier to spot than one
-// presenting its own. The User-Agent is Chrome's own with "Headless"
-// removed.
+// jar and proxy are applied, and so is its profile's User-Agent
+// (fetch.DefaultUserAgent when the request has no profile or the profile
+// names none). The profile's other headers are left to Chrome.
 func (b *Browser) Fetch(ctx context.Context, req fetch.Request) (*fetch.Response, error) {
 	u, err := url.Parse(req.URL)
 	if err != nil {
@@ -246,17 +243,20 @@ func call[P, R any](cmd cdp.Command[P, R], params P) chromedp.Action[chromedp.Vo
 	})
 }
 
-// identity sets the User-Agent (Chrome's own, minus "Headless"), the
-// language and the timezone.
+// identity sets the User-Agent, the language and the timezone. The
+// User-Agent is the one the request's profile names, or
+// fetch.DefaultUserAgent, so a page rendered in Chrome identifies forage
+// just as an HTTP fetch does.
 func identity(req fetch.Request) chromedp.Action[chromedp.Void] {
+	userAgent := fetch.DefaultUserAgent
+	if req.Profile != nil && req.Profile.UserAgent() != "" {
+		userAgent = req.Profile.UserAgent()
+	}
 	return chromedp.Func(func(ctx context.Context, t *chromedp.Target) error {
-		v, err := cdp.Call(ctx, t, cdpbrowser.GetVersion, cdp.Empty{})
-		if err == nil {
-			_, err = cdp.Call(ctx, t, emulation.SetUserAgentOverride, emulation.SetUserAgentOverrideParams{
-				UserAgent:      strings.ReplaceAll(v.UserAgent, "HeadlessChrome", "Chrome"),
-				AcceptLanguage: fetch.AcceptLanguage(req.Language),
-			})
-		}
+		_, err := cdp.Call(ctx, t, emulation.SetUserAgentOverride, emulation.SetUserAgentOverrideParams{
+			UserAgent:      userAgent,
+			AcceptLanguage: fetch.AcceptLanguage(req.Language),
+		})
 		if err == nil && req.Language != "" {
 			locale := strings.ReplaceAll(strings.SplitN(req.Language, ",", 2)[0], "-", "_")
 			_, err = cdp.Call(ctx, t, emulation.SetLocaleOverride, emulation.SetLocaleOverrideParams{Locale: locale})

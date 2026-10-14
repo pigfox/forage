@@ -37,7 +37,6 @@ type connectProxy struct {
 	hits     atomic.Int64
 	wantAuth string // "Basic ..." when credentials are required
 	status   int    // when non-zero, CONNECT is answered with this status
-	garbage  bool   // when set, data follows the CONNECT response
 }
 
 func newConnectProxy(t *testing.T) *connectProxy {
@@ -96,9 +95,6 @@ func (p *connectProxy) serve(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_, _ = buf.WriteString("HTTP/1.1 200 Connection established\r\n\r\n")
-	if p.garbage {
-		_, _ = buf.WriteString("unexpected")
-	}
 	_ = buf.Flush()
 	pipe(conn, target)
 }
