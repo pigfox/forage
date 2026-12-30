@@ -4,7 +4,7 @@ go 1.27.1
 
 require (
 	github.com/PuerkitoBio/goquery v1.13.0
-	github.com/andybalholm/brotli v1.2.6
+	github.com/andybalholm/brotli v1.2.7
 	github.com/andybalholm/cascadia v1.3.5
 	github.com/chromedp/cdproto v0.157.11
 	github.com/chromedp/chromedp v0.21.0
